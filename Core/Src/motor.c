@@ -1,6 +1,7 @@
 #include "motor.h"
 
 #define ENCODER_COUNTS_PER_REVOLUTION 1135
+#define ENCODER_RPM_FILTER_SAMPLES    5U
 
 static TIM_HandleTypeDef *pwm_timer;
 static TIM_HandleTypeDef *enc_timer;
@@ -8,6 +9,12 @@ static int32_t encoder_position;
 static uint16_t encoder_position_last_counter;
 static uint16_t encoder_speed_last_counter;
 static uint32_t encoder_last_time;
+static int16_t encoder_count_deltas[ENCODER_RPM_FILTER_SAMPLES];
+static uint32_t encoder_elapsed_times[ENCODER_RPM_FILTER_SAMPLES];
+static uint8_t encoder_filter_index;
+static uint8_t encoder_filter_count;
+static int32_t encoder_filtered_count_sum;
+static uint32_t encoder_filtered_elapsed_sum;
 static float encoder_rpm;
 
 void Motor_Init(TIM_HandleTypeDef *htim_pwm, TIM_HandleTypeDef *htim_encoder)
@@ -65,7 +72,7 @@ int32_t Motor_GetEncoderPosition(void)
     uint16_t current_counter = (uint16_t)__HAL_TIM_GET_COUNTER(enc_timer);
     int16_t delta = (int16_t)(current_counter - encoder_position_last_counter);
 
-    encoder_position += delta;
+    encoder_position -= delta;
     encoder_position_last_counter = current_counter;
 
     return encoder_position;
@@ -78,10 +85,19 @@ void Motor_ResetEncoder(void)
     encoder_speed_last_counter = 0;
     encoder_position = 0;
     encoder_last_time = HAL_GetTick();
+    encoder_filter_index = 0U;
+    encoder_filter_count = 0U;
+    encoder_filtered_count_sum = 0;
+    encoder_filtered_elapsed_sum = 0U;
+    for (uint8_t i = 0U; i < ENCODER_RPM_FILTER_SAMPLES; i++)
+    {
+        encoder_count_deltas[i] = 0;
+        encoder_elapsed_times[i] = 0U;
+    }
     encoder_rpm = 0.0f;
 }
 
-float Motor_GetEncoderRPM(void)
+void Motor_UpdateEncoderRPM(void)
 {
     const uint32_t current_time = HAL_GetTick();
     const uint32_t elapsed_ms = current_time - encoder_last_time;
@@ -92,13 +108,37 @@ float Motor_GetEncoderRPM(void)
 
     if (elapsed_ms == 0U)
     {
-        return encoder_rpm;
+        return;
     }
 
-    encoder_rpm = ((float)count_delta * 60000.0f) /
-                  ((float)elapsed_ms * ENCODER_COUNTS_PER_REVOLUTION);
+    if (encoder_filter_count == ENCODER_RPM_FILTER_SAMPLES)
+    {
+        encoder_filtered_count_sum -=
+            encoder_count_deltas[encoder_filter_index];
+        encoder_filtered_elapsed_sum -=
+            encoder_elapsed_times[encoder_filter_index];
+    }
+    else
+    {
+        encoder_filter_count++;
+    }
+
+    encoder_count_deltas[encoder_filter_index] = count_delta;
+    encoder_elapsed_times[encoder_filter_index] = elapsed_ms;
+    encoder_filtered_count_sum += count_delta;
+    encoder_filtered_elapsed_sum += elapsed_ms;
+    encoder_filter_index =
+        (uint8_t)((encoder_filter_index + 1U) % ENCODER_RPM_FILTER_SAMPLES);
+
+    // Alinea el signo del encoder con Motor_SetSpeed: positivo usa TIM3 CH1.
+    encoder_rpm = (-(float)encoder_filtered_count_sum * 60000.0f) /
+                  ((float)encoder_filtered_elapsed_sum *
+                   ENCODER_COUNTS_PER_REVOLUTION);
     encoder_speed_last_counter = current_counter;
     encoder_last_time = current_time;
+}
 
+float Motor_GetEncoderRPM(void)
+{
     return encoder_rpm;
 }
