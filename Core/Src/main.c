@@ -24,6 +24,7 @@
 #include "motor.h"
 #include "app_motor.h"
 #include <stdio.h>
+#include <stdint.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,7 +34,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define UART_COMMAND_BUFFER_SIZE 8U
+#define UART_COMMAND_IDLE_TIMEOUT_MS 100U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -49,6 +51,15 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 static uint32_t last_encoder_report;
+static uint8_t uart_rx_byte;
+static volatile char uart_command_buffer[UART_COMMAND_BUFFER_SIZE];
+static volatile uint8_t uart_command_length;
+static volatile uint8_t uart_command_overflow;
+static volatile uint32_t uart_last_rx_time;
+static volatile uint8_t uart_response_pending;
+static volatile uint8_t uart_response_valid;
+static volatile int16_t uart_response_target_rpm;
+static volatile uint8_t uart_rx_error_pending;
 
 /* USER CODE END PV */
 
@@ -59,12 +70,217 @@ static void MX_TIM3_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
+static uint8_t UART_ParseTargetRPM(const char *text, int16_t *target_rpm);
+static void UART_ProcessCommandByte(uint8_t byte);
+static void UART_ProcessCommandLine(const char *text, uint8_t overflow);
+static void UART_CheckCommandTimeout(void);
+static void UART_SendPendingResponse(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static uint8_t UART_ParseTargetRPM(const char *text, int16_t *target_rpm)
+{
+  uint8_t negative = 0U;
+  uint8_t has_digit = 0U;
+  uint32_t magnitude = 0U;
+  uint32_t limit = 32767U;
 
+  if (*text == '-' || *text == '+')
+  {
+    negative = (*text == '-') ? 1U : 0U;
+    text++;
+  }
+
+  if (negative != 0U)
+  {
+    limit = 32768U;
+  }
+
+  while (*text != '\0')
+  {
+    uint32_t digit;
+
+    if (*text < '0' || *text > '9')
+    {
+      return 0U;
+    }
+
+    digit = (uint32_t)(*text - '0');
+    if (magnitude > (limit - digit) / 10U)
+    {
+      return 0U;
+    }
+
+    magnitude = magnitude * 10U + digit;
+    has_digit = 1U;
+    text++;
+  }
+
+  if (has_digit == 0U)
+  {
+    return 0U;
+  }
+
+  if (negative != 0U)
+  {
+    *target_rpm = (magnitude == 32768U) ?
+                  INT16_MIN : (int16_t)-(int32_t)magnitude;
+  }
+  else
+  {
+    *target_rpm = (int16_t)magnitude;
+  }
+
+  return 1U;
+}
+
+static void UART_ProcessCommandByte(uint8_t byte)
+{
+  if (byte == '\r' || byte == '\n')
+  {
+    if (uart_command_length > 0U || uart_command_overflow != 0U)
+    {
+      char line[UART_COMMAND_BUFFER_SIZE];
+
+      for (uint8_t i = 0U; i < uart_command_length; i++)
+      {
+        line[i] = uart_command_buffer[i];
+      }
+      line[uart_command_length] = '\0';
+      UART_ProcessCommandLine(line, uart_command_overflow);
+    }
+
+    uart_command_length = 0U;
+    uart_command_overflow = 0U;
+    uart_last_rx_time = HAL_GetTick();
+    return;
+  }
+
+  if (uart_command_overflow != 0U)
+  {
+    return;
+  }
+
+  if (uart_command_length < sizeof(uart_command_buffer) - 1U)
+  {
+    uart_command_buffer[uart_command_length++] = (char)byte;
+    uart_command_buffer[uart_command_length] = '\0';
+    uart_last_rx_time = HAL_GetTick();
+  }
+  else
+  {
+    uart_command_overflow = 1U;
+    uart_last_rx_time = HAL_GetTick();
+  }
+}
+
+static void UART_ProcessCommandLine(const char *text, uint8_t overflow)
+{
+  int16_t target_rpm;
+
+  if (overflow == 0U && UART_ParseTargetRPM(text, &target_rpm) != 0U)
+  {
+    App_Motor_SetTargetRPM(target_rpm);
+    uart_response_valid = 1U;
+    uart_response_target_rpm = target_rpm;
+  }
+  else
+  {
+    uart_response_valid = 0U;
+  }
+
+  uart_response_pending = 1U;
+}
+
+static void UART_CheckCommandTimeout(void)
+{
+  char line[UART_COMMAND_BUFFER_SIZE];
+  uint8_t line_length = 0U;
+  uint8_t overflow = 0U;
+  uint32_t interrupt_state;
+  uint32_t current_time = HAL_GetTick();
+
+  interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  if ((uart_command_length > 0U || uart_command_overflow != 0U) &&
+      current_time - uart_last_rx_time >= UART_COMMAND_IDLE_TIMEOUT_MS)
+  {
+    line_length = uart_command_length;
+    overflow = uart_command_overflow;
+    for (uint8_t i = 0U; i < line_length; i++)
+    {
+      line[i] = uart_command_buffer[i];
+    }
+    line[line_length] = '\0';
+    uart_command_length = 0U;
+    uart_command_overflow = 0U;
+    UART_ProcessCommandLine(line, overflow);
+  }
+  if (interrupt_state == 0U)
+  {
+    __enable_irq();
+  }
+}
+
+static void UART_SendPendingResponse(void)
+{
+  uint8_t response_pending;
+  uint8_t response_valid;
+  uint8_t receive_error_pending;
+  int16_t target_rpm;
+  char response[48];
+  int length;
+  uint32_t interrupt_state;
+
+  interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  response_pending = uart_response_pending;
+  response_valid = uart_response_valid;
+  target_rpm = uart_response_target_rpm;
+  receive_error_pending = uart_rx_error_pending;
+  uart_response_pending = 0U;
+  uart_rx_error_pending = 0U;
+  if (interrupt_state == 0U)
+  {
+    __enable_irq();
+  }
+
+  if (response_pending != 0U && response_valid != 0U)
+  {
+    length = snprintf(response, sizeof(response), "SETPOINT=%d RPM\r\n",
+                      (int)target_rpm);
+  }
+  else if (response_pending != 0U)
+  {
+    length = snprintf(response, sizeof(response),
+                      "ERR: enter signed integer RPM [-32768,32767]\r\n");
+  }
+  else
+  {
+    length = 0;
+  }
+
+  if (length > 0 &&
+      (length >= (int)sizeof(response) ||
+       HAL_UART_Transmit(&huart2, (uint8_t *)response, (uint16_t)length, 50U)
+           != HAL_OK))
+  {
+    Error_Handler();
+  }
+
+  if (receive_error_pending != 0U)
+  {
+    static const uint8_t error_message[] = "ERR: UART receive error\r\n";
+
+    if (HAL_UART_Transmit(&huart2, (uint8_t *)error_message,
+                          sizeof(error_message) - 1U, 50U) != HAL_OK)
+    {
+      Error_Handler();
+    }
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -101,8 +317,21 @@ int main(void)
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 Motor_Init(&htim3, &htim4); // Inicializa hardware
-  App_Motor_Init();           // Inicializa la máquina de estados
+  App_Motor_Init();
   last_encoder_report = HAL_GetTick();
+  if (HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1U) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  {
+    static const uint8_t prompt[] =
+        "Send signed RPM (Enter optional); 0 stops the motor\r\n";
+    if (HAL_UART_Transmit(&huart2, (uint8_t *)prompt,
+                          sizeof(prompt) - 1U, 50U) != HAL_OK)
+    {
+      Error_Handler();
+    }
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -112,7 +341,9 @@ Motor_Init(&htim3, &htim4); // Inicializa hardware
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    App_Motor_Run(); // Ejecuta la secuencia sin bloquear el CPU
+    App_Motor_Run();
+    UART_CheckCommandTimeout();
+    UART_SendPendingResponse();
 
     if (HAL_GetTick() - last_encoder_report >= 10U)
     {
@@ -363,7 +594,29 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    UART_ProcessCommandByte(uart_rx_byte);
+    if (HAL_UART_Receive_IT(huart, &uart_rx_byte, 1U) != HAL_OK)
+    {
+      uart_rx_error_pending = 1U;
+    }
+  }
+}
 
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    uart_rx_error_pending = 1U;
+    if (HAL_UART_Receive_IT(huart, &uart_rx_byte, 1U) != HAL_OK)
+    {
+      uart_rx_error_pending = 1U;
+    }
+  }
+}
 /* USER CODE END 4 */
 
 /**

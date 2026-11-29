@@ -21,7 +21,10 @@ int32_t Motor_GetEncoderPosition(void);
 // Reinicia la posición y el contador del encoder
 void Motor_ResetEncoder(void);
 
-// Devuelve la velocidad del encoder en revoluciones por minuto
+// Actualiza la velocidad filtrada del encoder; llamarla periódicamente.
+void Motor_UpdateEncoderRPM(void);
+
+// Devuelve la última velocidad calculada en revoluciones por minuto.
 float Motor_GetEncoderRPM(void);
 
 #endif
